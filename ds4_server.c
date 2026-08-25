@@ -8425,6 +8425,7 @@ struct server_slot {
     live_tool_state anthropic_live;
     visible_live_state thinking_live;
     int continued_last_store_tokens;
+    visible_live_state dispatch_text;
 
     job *assigned;
     job *running;
@@ -8744,6 +8745,91 @@ static void visible_live_free(visible_live_state *st) {
     if (!st) return;
     visible_live_clear_locked(st);
     memset(st, 0, sizeof(*st));
+}
+
+static void dispatch_text_clear(server *s, server_slot *slot) {
+    if (!s || !slot) return;
+    pthread_mutex_lock(&s->tool_mu);
+    visible_live_clear_locked(&slot->dispatch_text);
+    pthread_mutex_unlock(&s->tool_mu);
+}
+
+/* Remember the exact rendered bytes represented by the live session without
+ * detokenizing its complete history.  The request prompt and sampled output
+ * are already available as text on ordinary generation paths. */
+static void dispatch_text_remember(server *s, server_slot *slot, int live,
+                                   const char *prompt, size_t prompt_len,
+                                   const char *generated, size_t generated_len) {
+    if (!s || !slot) return;
+    char *text = NULL;
+    size_t text_len = 0;
+    if (live > 0 && prompt && (generated || generated_len == 0) &&
+        prompt_len < SIZE_MAX &&
+        generated_len <= SIZE_MAX - prompt_len - 1) {
+        text_len = prompt_len + generated_len;
+        text = xmalloc(text_len + 1);
+        memcpy(text, prompt, prompt_len);
+        if (generated_len) memcpy(text + prompt_len, generated, generated_len);
+        text[text_len] = '\0';
+    }
+
+    pthread_mutex_lock(&s->tool_mu);
+    visible_live_clear_locked(&slot->dispatch_text);
+    slot->dispatch_text.visible_text = text;
+    slot->dispatch_text.visible_len = text ? text_len : 0;
+    slot->dispatch_text.live_tokens = text ? live : 0;
+    slot->dispatch_text.valid = text != NULL;
+    pthread_mutex_unlock(&s->tool_mu);
+}
+
+typedef struct {
+    int live_tokens;
+    int prompt_tokens;
+    int completion_tokens;
+    bool response_ok;
+    bool prompt_matches_session;
+    bool generated_matches_session;
+    bool recovery_attempted;
+    const char *finish;
+    const char *prompt;
+    const char *generated;
+    size_t generated_len;
+} dispatch_text_generation;
+
+/* Publish a generic routing key only when the returned bytes describe the
+ * complete live token frontier. Unsafe finishes also clear any stale key so a
+ * later scheduler pass cannot route by state from an earlier generation. */
+static void dispatch_text_finish_generation(
+        server *s, server_slot *slot, const dispatch_text_generation *gen) {
+    if (!gen || !gen->response_ok || !gen->finish ||
+        !strcmp(gen->finish, "error") || !gen->prompt ||
+        gen->live_tokens < 0 || gen->prompt_tokens < 0 ||
+        gen->completion_tokens < 0 ||
+        gen->prompt_tokens > gen->live_tokens ||
+        gen->live_tokens - gen->prompt_tokens != gen->completion_tokens ||
+        !gen->prompt_matches_session || !gen->generated_matches_session ||
+        gen->recovery_attempted) {
+        dispatch_text_clear(s, slot);
+        return;
+    }
+    dispatch_text_remember(s, slot, gen->live_tokens,
+                           gen->prompt, strlen(gen->prompt),
+                           gen->generated ? gen->generated : "",
+                           gen->generated_len);
+}
+
+static bool dispatch_prompt_is_session_text(
+        bool responses_live_continuation,
+        bool anthropic_live_continuation,
+        bool thinking_live_continuation,
+        int disk_cached, uint8_t disk_cache_ext_flags) {
+    return !responses_live_continuation &&
+           !anthropic_live_continuation &&
+           !thinking_live_continuation &&
+           !(disk_cached > 0 &&
+             (disk_cache_ext_flags &
+              (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+               DS4_KVSTORE_EXT_THINKING_VISIBLE)));
 }
 
 static void thinking_live_clear(server *s, server_slot *slot) {
@@ -9412,6 +9498,24 @@ static bool byte_prefix_match(const char *text, size_t text_len,
     return ds4_kvstore_byte_prefix_match(text, text_len, prefix, prefix_len);
 }
 
+static bool live_text_prefix_matches(int live, const char *prompt,
+                                     size_t prompt_len, int prefix_live,
+                                     const char *prefix, size_t prefix_len,
+                                     bool require_suffix) {
+    if (prefix_live != live || !prefix) return false;
+    if (require_suffix && prefix_len >= prompt_len) return false;
+    if (prefix_len > prompt_len) return false;
+    /* Wrong sessions commonly share a long system prefix and diverge near the
+     * end. Reject those cheaply, then retain the full comparison as proof. */
+    const size_t tail_len = 32;
+    if (prefix_len > tail_len &&
+        memcmp(prompt + prefix_len - tail_len,
+               prefix + prefix_len - tail_len, tail_len) != 0) {
+        return false;
+    }
+    return byte_prefix_match(prompt, prompt_len, prefix, prefix_len);
+}
+
 
 static void tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     ds4_kvstore_tokens_copy_prefix(dst, src, n);
@@ -9692,15 +9796,17 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
     const ds4_tokens *live_tokens = ds4_session_tokens(slot->session);
     if (!live_tokens || live_tokens->len <= 0) return 0;
 
-    size_t live_text_len = 0;
-    char *live_text = render_tokens_text(s->engine, live_tokens, &live_text_len);
     const size_t prompt_text_len = strlen(req->prompt_text);
-    if (!byte_prefix_match(req->prompt_text, prompt_text_len,
-                           live_text, live_text_len))
-    {
-        free(live_text);
-        return 0;
-    }
+    size_t live_text_len = 0;
+    pthread_mutex_lock(&s->tool_mu);
+    bool matched = slot->dispatch_text.valid && live_text_prefix_matches(
+        live_tokens->len, req->prompt_text, prompt_text_len,
+        slot->dispatch_text.live_tokens,
+        slot->dispatch_text.visible_text,
+        slot->dispatch_text.visible_len, false);
+    if (matched) live_text_len = slot->dispatch_text.visible_len;
+    pthread_mutex_unlock(&s->tool_mu);
+    if (!matched) return 0;
 
     /* This is the core text-prefix case.  The live graph is authoritative, so
      * keep its sampled tokenization and tokenize only the request bytes that
@@ -9709,7 +9815,6 @@ static int live_text_prefix_prompt(server *s, server_slot *slot,
     build_prompt_from_exact_prefix_and_text_suffix(
         s->engine, live_tokens, req->prompt_text + live_text_len,
         effective_prompt);
-    free(live_text);
     return live_tokens->len;
 }
 
@@ -9792,13 +9897,11 @@ static int responses_live_visible_prefix_prompt(server *s, server_slot *slot,
     const size_t prompt_len = strlen(req->prompt_text);
     size_t visible_len = 0;
     pthread_mutex_lock(&s->tool_mu);
-    bool ok = slot->responses_live.valid &&
-              slot->responses_live.live_tokens == live_pos &&
-              slot->responses_live.visible_text &&
-              slot->responses_live.visible_len < prompt_len &&
-              byte_prefix_match(req->prompt_text, prompt_len,
-                                slot->responses_live.visible_text,
-                                slot->responses_live.visible_len);
+    bool ok = slot->responses_live.valid && live_text_prefix_matches(
+        live_pos, req->prompt_text, prompt_len,
+        slot->responses_live.live_tokens,
+        slot->responses_live.visible_text,
+        slot->responses_live.visible_len, true);
     if (ok) visible_len = slot->responses_live.visible_len;
     pthread_mutex_unlock(&s->tool_mu);
     if (!ok) return 0;
@@ -9835,13 +9938,11 @@ static int thinking_live_visible_prefix_prompt(server *s, server_slot *slot,
     const size_t prompt_len = strlen(req->prompt_text);
     size_t visible_len = 0;
     pthread_mutex_lock(&s->tool_mu);
-    bool ok = slot->thinking_live.valid &&
-              slot->thinking_live.live_tokens == live_pos &&
-              slot->thinking_live.visible_text &&
-              slot->thinking_live.visible_len < prompt_len &&
-              byte_prefix_match(req->prompt_text, prompt_len,
-                                slot->thinking_live.visible_text,
-                                slot->thinking_live.visible_len);
+    bool ok = slot->thinking_live.valid && live_text_prefix_matches(
+        live_pos, req->prompt_text, prompt_len,
+        slot->thinking_live.live_tokens,
+        slot->thinking_live.visible_text,
+        slot->thinking_live.visible_len, true);
     if (ok) visible_len = slot->thinking_live.visible_len;
     pthread_mutex_unlock(&s->tool_mu);
     if (!ok) return 0;
@@ -11299,6 +11400,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    /* Prefix probing is complete. Any earlier rewind or following disk load,
+     * sync, or generation can change the session, so the old routing key must
+     * not survive an early return with a coincidentally equal token count. */
+    dispatch_text_clear(s, slot);
     if (cached == 0 && old_pos > 0) {
         server_log(DS4_LOG_WARNING,
                    "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d reason=%s",
@@ -11333,6 +11438,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         responses_protocol &&
         j->req.responses_requires_live_reasoning &&
         !responses_reasoning_state_preserved;
+    const bool dispatch_prompt_matches_session =
+        dispatch_prompt_is_session_text(
+            responses_live_continuation,
+            anthropic_live_continuation,
+            thinking_live_continuation,
+            disk_cached, disk_cache_ext_flags);
     const int prompt_tokens = prompt_for_sync->len;
     /* OpenAI usage details: the reusable prefix is a cache read, while the
      * effective prompt suffix evaluated by ds4_session_sync() is written into
@@ -11605,6 +11716,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 decode_again:
     ;
     buf text = {0};
+    bool generated_text_matches_session = true;
     size_t plain_stream_pos = 0;
     size_t stop_scan_from = 0;
     const char *finish = "length";
@@ -11866,6 +11978,7 @@ decode_again:
                 finish = "stop";
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
+                generated_text_matches_session = false;
                 pthread_mutex_lock(&s->inference_mu);
                 ds4_session_invalidate(slot->session);
                 pthread_mutex_unlock(&s->inference_mu);
@@ -11923,6 +12036,7 @@ decode_again:
                 free(text.ptr);
                 text.ptr = buf_take(&repaired);
                 text.len = strlen(text.ptr);
+                generated_text_matches_session = false;
                 saw_tool_end = true;
                 completed_truncation = true;
                 server_log(DS4_LOG_WARNING,
@@ -12199,6 +12313,7 @@ decode_again:
          * replaying those bytes keeps future prompts aligned without rebuilding
          * hidden reasoning.  Responses deliberately skips this path because its
          * previous_response_id contract binds the next turn to live state. */
+        generated_text_matches_session = false;
         canonicalize_tool_checkpoint(s, slot, j, ctx_span, trace_id,
                                      parsed_content ? parsed_content : "",
                                      parsed_reasoning, &parsed_calls);
@@ -12338,6 +12453,19 @@ decode_again:
                        now_sec() - t0);
         }
     }
+    dispatch_text_finish_generation(s, slot, &(dispatch_text_generation){
+        .live_tokens = ds4_session_pos(slot->session),
+        .prompt_tokens = prompt_tokens,
+        .completion_tokens = completion,
+        .response_ok = response_ok,
+        .prompt_matches_session = dispatch_prompt_matches_session,
+        .generated_matches_session = generated_text_matches_session,
+        .recovery_attempted = dsml_recovery_attempted,
+        .finish = final_finish,
+        .prompt = j->req.prompt_text,
+        .generated = text.ptr,
+        .generated_len = text.len,
+    });
     free(parsed_content);
     free(parsed_reasoning);
     tool_calls_free(&parsed_calls);
@@ -12397,13 +12525,86 @@ static int job_required_slot_locked(server *s, const job *j) {
     return -1;
 }
 
-static int job_slot_score(server *s, server_slot *slot, const job *j,
-                          int required_slot) {
-    if (!s || !slot || !j || slot->busy || slot->assigned) return INT_MIN;
-    if (required_slot >= 0 && slot->id != required_slot) return INT_MIN;
-    if (required_slot == slot->id) return INT_MAX;
+typedef struct {
+    int reusable;
+    bool empty;
+    int common;
+} job_slot_rank;
+
+static job_slot_rank job_slot_cache_rank(bool backend_can_rewind,
+    int live, int prompt_len, int common) {
+    job_slot_rank rank = {
+        .empty = live <= 0,
+        .common = common,
+    };
+    if (live > 0 && common == live && prompt_len >= live) {
+        rank.reusable = live;
+    } else {
+        int rewind = live_prefix_rewind_target(backend_can_rewind, live,
+                                               prompt_len, common);
+        if (rewind > 0) rank.reusable = rewind;
+    }
+    return rank;
+}
+
+/* Cache preference is lexicographic: actual reuse, empty capacity, then raw
+ * common prefix as a last tie-breaker among occupied cache misses. */
+static bool job_slot_rank_better(job_slot_rank candidate,
+                                 job_slot_rank current) {
+    if (candidate.reusable != current.reusable) {
+        return candidate.reusable > current.reusable;
+    }
+    if (candidate.empty != current.empty) return candidate.empty;
+    return candidate.common > current.common;
+}
+
+/* dispatch_jobs_locked() holds tool_mu, so both remembered visible-prefix
+ * state and the idle checkpoint's rendered text are stable here. */
+static bool job_slot_has_reusable_text_locked(server_slot *slot,
+                                              const request *req, int live) {
+    if (!slot || !req || !req->prompt_text || live <= 0) return false;
+    const size_t prompt_len = strlen(req->prompt_text);
+
+    if (req->api == API_RESPONSES && slot->responses_live.valid &&
+        live_text_prefix_matches(
+            live, req->prompt_text, prompt_len,
+            slot->responses_live.live_tokens,
+            slot->responses_live.visible_text,
+            slot->responses_live.visible_len, true)) {
+        return true;
+    }
+    if (req->kind == REQ_CHAT && req->api != API_RESPONSES &&
+        slot->thinking_live.valid && live_text_prefix_matches(
+            live, req->prompt_text, prompt_len,
+            slot->thinking_live.live_tokens,
+            slot->thinking_live.visible_text,
+            slot->thinking_live.visible_len, true)) {
+        return true;
+    }
+
+    return slot->dispatch_text.valid && live_text_prefix_matches(
+        live, req->prompt_text, prompt_len,
+        slot->dispatch_text.live_tokens,
+        slot->dispatch_text.visible_text,
+        slot->dispatch_text.visible_len, false);
+}
+
+static bool job_slot_available(const server_slot *slot) {
+    return slot && slot->session && !slot->busy && !slot->assigned;
+}
+
+static job_slot_rank job_slot_score(server *s, server_slot *slot,
+                                    const job *j) {
+    int live = ds4_session_pos(slot->session);
     int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
-    return common;
+    bool backend_can_rewind = s->engine && ds4_engine_is_glm_dsa(s->engine);
+    job_slot_rank rank = job_slot_cache_rank(
+        backend_can_rewind, live, j->req.prompt.len, common);
+    if (rank.reusable == 0 &&
+        job_slot_has_reusable_text_locked(slot, &j->req, live)) {
+        rank.reusable = live;
+    }
+    return rank;
 }
 
 static void dispatch_jobs_locked(server *s) {
@@ -12412,31 +12613,35 @@ static void dispatch_jobs_locked(server *s) {
         job *chosen = NULL;
         job *chosen_prev = NULL;
         server_slot *chosen_slot = NULL;
-        int chosen_score = INT_MIN;
 
         pthread_mutex_lock(&s->tool_mu);
         job *prev = NULL;
         for (job *j = s->head; j; prev = j, j = j->next) {
             int required = job_required_slot_locked(s, j);
             server_slot *best = NULL;
-            int best_score = INT_MIN;
-            for (int i = 0; i < s->slot_count; i++) {
-                int score = job_slot_score(s, &s->slots[i], j, required);
-                if (score > best_score) {
-                    best_score = score;
-                    best = &s->slots[i];
+            job_slot_rank best_score = {0};
+            if (required >= 0) {
+                server_slot *slot = &s->slots[required];
+                if (job_slot_available(slot)) best = slot;
+            } else {
+                for (int i = 0; i < s->slot_count; i++) {
+                    server_slot *slot = &s->slots[i];
+                    if (!job_slot_available(slot)) continue;
+                    job_slot_rank score = job_slot_score(s, slot, j);
+                    if (!best || job_slot_rank_better(score, best_score)) {
+                        best_score = score;
+                        best = slot;
+                    }
                 }
             }
             if (best) {
                 chosen = j;
                 chosen_prev = prev;
                 chosen_slot = best;
-                chosen_score = best_score;
                 break; /* FIFO among jobs that can run now. */
             }
         }
         pthread_mutex_unlock(&s->tool_mu);
-        (void)chosen_score;
         if (!chosen || !chosen_slot) break;
 
         if (chosen_prev) chosen_prev->next = chosen->next;
@@ -13024,6 +13229,7 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->responses_live);
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
+        visible_live_free(&slot->dispatch_text);
         if (slot->session) ds4_session_free(slot->session);
     }
     free(s->slot_threads);
@@ -13650,6 +13856,194 @@ static void test_batched_live_continuation_slot_binding(void) {
     request_free(&j.req);
     live_tool_state_free(&slots[1].responses_live);
     live_tool_state_free(&slots[2].anthropic_live);
+}
+
+static void test_batched_slot_rank_preserves_resident_cache(void) {
+    const int resident_tokens = 16 * 1024;
+    job_slot_rank resident_miss = job_slot_cache_rank(
+        false, resident_tokens, 128, 1);
+    job_slot_rank empty = job_slot_cache_rank(false, 0, 128, 0);
+
+    /* A trivial shared prefix is not reusable and must not evict 16K of KV
+     * state while an empty session is available. */
+    TEST_ASSERT(job_slot_rank_better(empty, resident_miss));
+    TEST_ASSERT(!job_slot_rank_better(resident_miss, empty));
+
+    /* A real continuation still takes priority over an empty session. */
+    job_slot_rank continuation = job_slot_cache_rank(
+        false, resident_tokens, resident_tokens + 16, resident_tokens);
+    TEST_ASSERT(job_slot_rank_better(continuation, empty));
+
+    job_slot_rank glm_rewind = job_slot_cache_rank(
+        true, resident_tokens, resident_tokens / 2, resident_tokens / 2);
+    TEST_ASSERT(glm_rewind.reusable == resident_tokens / 2 - 1);
+    TEST_ASSERT(job_slot_rank_better(glm_rewind, empty));
+
+}
+
+static void test_dispatch_text_generation_lifecycle(void) {
+    server s = {0};
+    server_slot slot = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    const dispatch_text_generation ordinary = {
+        .live_tokens = 12,
+        .prompt_tokens = 10,
+        .completion_tokens = 2,
+        .response_ok = true,
+        .prompt_matches_session = true,
+        .generated_matches_session = true,
+        .finish = "stop",
+        .prompt = "prompt",
+        .generated = "answer",
+        .generated_len = strlen("answer"),
+    };
+    request continuation = {
+        .kind = REQ_CHAT,
+        .api = API_OPENAI,
+        .prompt_text = "promptanswer follow up",
+    };
+
+    dispatch_text_finish_generation(&s, &slot, &ordinary);
+    TEST_ASSERT(slot.dispatch_text.valid);
+    TEST_ASSERT(!strcmp(slot.dispatch_text.visible_text, "promptanswer"));
+    TEST_ASSERT(job_slot_has_reusable_text_locked(
+        &slot, &continuation, ordinary.live_tokens));
+
+    const struct {
+        const char *name;
+        int extra_live_tokens;
+        bool response_ok;
+        const char *finish;
+        bool prompt_matches_session;
+        bool generated_matches_session;
+        bool recovery_attempted;
+    } suppressed[] = {
+        {"cancelled",                       0, false, "stop",  true,  true,  false},
+        {"error finish",                    0, true,  "error", true,  true,  false},
+        {"speculative over-commit",          1, true,  "stop",  true,  true,  false},
+        {"hidden or visible-key continuation", 0, true, "stop", false, true, false},
+        {"custom stop or rewritten output",  0, true,  "stop",  true,  false, false},
+        {"DSML recovery",                   0, true,  "stop",  true,  true,  true},
+    };
+
+    for (size_t i = 0; i < sizeof(suppressed) / sizeof(suppressed[0]); i++) {
+        dispatch_text_generation generation = ordinary;
+        generation.live_tokens += suppressed[i].extra_live_tokens;
+        generation.response_ok = suppressed[i].response_ok;
+        generation.finish = suppressed[i].finish;
+        generation.prompt_matches_session =
+            suppressed[i].prompt_matches_session;
+        generation.generated_matches_session =
+            suppressed[i].generated_matches_session;
+        generation.recovery_attempted = suppressed[i].recovery_attempted;
+        dispatch_text_remember(&s, &slot, 99,
+                               "stale", strlen("stale"), "", 0);
+        dispatch_text_finish_generation(&s, &slot, &generation);
+        if (slot.dispatch_text.valid) {
+            fprintf(stderr, "dispatch route unexpectedly survived: %s\n",
+                    suppressed[i].name);
+        }
+        TEST_ASSERT(!slot.dispatch_text.valid);
+        TEST_ASSERT(!job_slot_has_reusable_text_locked(
+            &slot, &continuation, generation.live_tokens));
+    }
+
+    visible_live_free(&slot.dispatch_text);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_batched_slot_text_reuse_ranking(void) {
+    const int live = 16 * 1024;
+    server s = {0};
+    server_slot slot = {0};
+    request req = {
+        .kind = REQ_CHAT,
+        .api = API_OPENAI,
+        .prompt_text = "rendered history plus suffix",
+    };
+
+    TEST_ASSERT(dispatch_prompt_is_session_text(false, false, false, 0, 0));
+    TEST_ASSERT(!dispatch_prompt_is_session_text(true, false, false, 0, 0));
+    TEST_ASSERT(!dispatch_prompt_is_session_text(false, true, false, 0, 0));
+    TEST_ASSERT(!dispatch_prompt_is_session_text(false, false, true, 0, 0));
+    TEST_ASSERT(!dispatch_prompt_is_session_text(
+        false, false, false, 512, DS4_KVSTORE_EXT_RESPONSES_VISIBLE));
+    TEST_ASSERT(!dispatch_prompt_is_session_text(
+        false, false, false, 512, DS4_KVSTORE_EXT_THINKING_VISIBLE));
+
+    pthread_mutex_init(&s.tool_mu, NULL);
+    dispatch_text_remember(&s, &slot, live,
+                           "rendered ", strlen("rendered "),
+                           "history", strlen("history"));
+    TEST_ASSERT(slot.dispatch_text.valid);
+    TEST_ASSERT(slot.dispatch_text.visible_len == strlen("rendered history"));
+    TEST_ASSERT(!strcmp(slot.dispatch_text.visible_text, "rendered history"));
+    TEST_ASSERT(job_slot_has_reusable_text_locked(&slot, &req, live));
+    slot.dispatch_text.live_tokens--;
+    TEST_ASSERT(!job_slot_has_reusable_text_locked(&slot, &req, live));
+    dispatch_text_clear(&s, &slot);
+    TEST_ASSERT(!slot.dispatch_text.valid);
+
+    chat_msgs initial = {0};
+    chat_msg initial_user = {0};
+    initial_user.role = xstrdup("user");
+    initial_user.content = xstrdup("question");
+    chat_msgs_push(&initial, initial_user);
+    char *initial_prompt = render_chat_prompt_text(
+        &initial, NULL, NULL, DS4_THINK_NONE);
+    const char *answer = "answer";
+    dispatch_text_remember(&s, &slot, live,
+                           initial_prompt, strlen(initial_prompt),
+                           answer, strlen(answer));
+
+    chat_msgs future_messages = {0};
+    chat_msg future_user = {0};
+    future_user.role = xstrdup("user");
+    future_user.content = xstrdup("question");
+    chat_msgs_push(&future_messages, future_user);
+    chat_msg future_assistant = {0};
+    future_assistant.role = xstrdup("assistant");
+    future_assistant.content = xstrdup(answer);
+    chat_msgs_push(&future_messages, future_assistant);
+    chat_msg next_user = {0};
+    next_user.role = xstrdup("user");
+    next_user.content = xstrdup("follow up");
+    chat_msgs_push(&future_messages, next_user);
+    char *future_prompt = render_chat_prompt_text(
+        &future_messages, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(live_text_prefix_matches(
+        live, future_prompt, strlen(future_prompt),
+        slot.dispatch_text.live_tokens,
+        slot.dispatch_text.visible_text,
+        slot.dispatch_text.visible_len, true));
+
+    free(future_prompt);
+    free(initial_prompt);
+    chat_msgs_free(&future_messages);
+    chat_msgs_free(&initial);
+    dispatch_text_clear(&s, &slot);
+    pthread_mutex_destroy(&s.tool_mu);
+
+    req.api = API_RESPONSES;
+    slot.responses_live.valid = true;
+    slot.responses_live.live_tokens = live;
+    slot.responses_live.visible_text = xstrdup("rendered history");
+    slot.responses_live.visible_len = strlen(slot.responses_live.visible_text);
+    TEST_ASSERT(job_slot_has_reusable_text_locked(&slot, &req, live));
+    slot.responses_live.live_tokens--;
+    TEST_ASSERT(!job_slot_has_reusable_text_locked(&slot, &req, live));
+    live_tool_state_free(&slot.responses_live);
+
+    req.api = API_OPENAI;
+    slot.thinking_live.valid = true;
+    slot.thinking_live.live_tokens = live;
+    slot.thinking_live.visible_text = xstrdup("rendered history");
+    slot.thinking_live.visible_len = strlen(slot.thinking_live.visible_text);
+    TEST_ASSERT(job_slot_has_reusable_text_locked(&slot, &req, live));
+    slot.thinking_live.visible_len = strlen(req.prompt_text);
+    TEST_ASSERT(!job_slot_has_reusable_text_locked(&slot, &req, live));
+    visible_live_free(&slot.thinking_live);
 }
 
 static void test_tool_schema_order_from_anthropic_schema(void) {
@@ -18313,6 +18707,9 @@ static void ds4_server_unit_tests_run(void) {
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_batched_live_continuation_slot_binding();
+    test_batched_slot_rank_preserves_resident_cache();
+    test_dispatch_text_generation_lifecycle();
+    test_batched_slot_text_reuse_ranking();
     test_request_defaults_use_min_p_filtering();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
